@@ -19,8 +19,11 @@ import time
 import unicodedata
 from datetime import datetime, timedelta
 
+from . import NoResults, SourceError
+
 BASE = "https://www.kleinanzeigen.de"
 SOURCE = "kleinanzeigen"
+LABEL = "Kleinanzeigen"
 
 _ARTICLE = re.compile(r'<article[^>]*\sdata-adid="(\d+)"[^>]*\sdata-href="([^"]+)"(.*?)</article>', re.S)
 _LDJSON = re.compile(r'<script type="application/ld\+json">(.*?)</script>', re.S)
@@ -156,6 +159,22 @@ def parse(page_html: str, now: float | None = None) -> list[dict]:
             "raw": None,
         })
     return out
+
+
+# The empty-results page carries this section; searches kept for things that may never be posted land here.
+_NO_RESULTS = re.compile(r'id="saved-search-empty-result"|Es wurden (?:leider )?keine Ergebnisse für')
+
+
+async def fetch(client, spec: dict, keyword: str | None) -> list[dict]:
+    """Page 1 of one keyword. httpx errors propagate, a non-200 raises SourceError."""
+    from ..config import HTTP_TIMEOUT
+    resp = await client.get(build_url(spec, page=1, keyword=keyword), timeout=HTTP_TIMEOUT)
+    if resp.status_code != 200:
+        raise SourceError(f"http {resp.status_code}", resp.status_code)
+    ads = parse(resp.text)
+    if not ads and _NO_RESULTS.search(resp.text):
+        return NoResults()           # a valid "no results" page, not a parser failure
+    return ads
 
 
 # --- is it still for sale? ---------------------------------------------------

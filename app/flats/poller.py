@@ -30,7 +30,7 @@ import time
 
 import httpx
 
-from .. import discord
+from .. import discord, health
 from ..config import HTTP_TIMEOUT
 from ..sources import kleinanzeigen
 from . import db as fdb
@@ -109,16 +109,20 @@ async def poll_ibw(client: httpx.AsyncClient, limiter, searches: list[dict], sta
             r = await client.get(ibw.page_url(page), timeout=HTTP_TIMEOUT)
         except httpx.HTTPError as exc:
             log.warning("ibw page %d: %s", page, exc)
+            health.fail("flats", ibw.SOURCE, f"fetch: {exc}")
             return
         if r.status_code != 200:
             log.warning("ibw page %d: http %s", page, r.status_code)
+            health.fail("flats", ibw.SOURCE, f"http {r.status_code}")
             return
         flats, total = ibw.parse(r.text)
         if not flats:
             if page == 1:
                 log.error("ibw: parsed 0 flats on page 1 -- markup changed?")
+                health.fail("flats", ibw.SOURCE, "parsed 0 flats")
                 return
             break
+        health.ok("flats", ibw.SOURCE)
         fresh = [f for f in flats if f["source_id"] not in known]
         for f in flats:
             seen.add(f["source_id"])
@@ -184,15 +188,18 @@ async def poll_ka(client, limiter, backoff, search: dict, searches: list[dict]) 
         r = await _get(client, limiter, backoff, ka.build_url(spec, page))
         if r is None or r.status_code != 200:
             fdb.search_state(search["id"], error=f"http {r.status_code if r is not None else 'error'}")
+            health.fail("flats", ka.SOURCE, f"http {r.status_code if r is not None else 'error'}")
             return
         backoff.ok()
         cards = ka.parse_list(r.text)
         if not cards:
             if page == 1:
                 fdb.search_state(search["id"], error="parsed 0 ads")
+                health.fail("flats", ka.SOURCE, "parsed 0 ads")
                 log.error("[%s] KA parsed 0 flats", search["name"])
                 return
             break
+        health.ok("flats", ka.SOURCE)
         cards_n += len(cards)
         for card in cards:
             have = fdb.get(card["source"], card["source_id"])
@@ -212,7 +219,9 @@ async def poll_ka(client, limiter, backoff, search: dict, searches: list[dict]) 
             fdb.upsert(flat)
             fits += match_everywhere(flat, searches) > 0
     fdb.search_state(search["id"], error=None, seeded=True)
-    log.info("[%s] KA %d cards, %d read, %d fit a search%s", search["name"], cards_n, details, fits,
+    # every 150 s per search: a line only when something was read
+    log.log(logging.INFO if details or not search["seeded"] else logging.DEBUG,
+            "[%s] KA %d cards, %d read, %d fit a search%s", search["name"], cards_n, details, fits,
              "" if search["seeded"] else " (seeded)")
 
 
@@ -280,8 +289,10 @@ async def poll_is24(client, limiter, search: dict, searches: list[dict]) -> None
         r = await _is24(client, limiter, "POST", url)
         if r is None or r.status_code != 200:
             log.warning("[%s] is24 page %d: http %s", search["name"], page, r.status_code if r is not None else "error")
+            health.fail("flats", is24.SOURCE, f"http {r.status_code if r is not None else 'error'}")
             return
         cards, pages = is24.parse_list(r.json())
+        health.ok("flats", is24.SOURCE)
         seen += len(cards)
         fresh = 0
         for card in cards:
@@ -348,7 +359,7 @@ async def poll_bienici(client, limiter, search: dict, searches: list[dict]) -> N
     if geo.country(spec) != "fr":
         return
     if not spec.get("bienici_zones"):
-        fdb.search_state(search["id"], error="Ort bei Bien'ici unbekannt")
+        fdb.search_state(search["id"], error="place unknown to Bien'ici")
         return
     known = fdb.known_ids(bienici.SOURCE)
     seen = read = fits = 0
@@ -356,8 +367,10 @@ async def poll_bienici(client, limiter, search: dict, searches: list[dict]) -> N
         r = await _bienici(client, limiter, bienici.search_url(spec, page))
         if r is None or r.status_code != 200:
             fdb.search_state(search["id"], error=f"Bien'ici http {r.status_code if r is not None else 'error'}")
+            health.fail("flats", bienici.SOURCE, f"http {r.status_code if r is not None else 'error'}")
             return
         ads, total = bienici.parse_list(r.json())
+        health.ok("flats", bienici.SOURCE)
         seen += len(ads)
         fresh = 0
         for ad in ads:

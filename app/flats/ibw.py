@@ -19,6 +19,8 @@ import re
 from datetime import datetime, timezone
 from urllib.parse import urlparse
 
+from . import wbs as wbs_text
+
 BASE = "https://www.inberlinwohnen.de"
 SOURCE = "inberlinwohnen"
 LIST_URL = f"{BASE}/wohnungsfinder/"
@@ -66,7 +68,7 @@ def title_wbs(title: str | None) -> int | None:
     t = title or ""
     if re.search(r"\b(ohne|kein\w*)\s+WBS\b", t, re.I):
         return 0
-    return 1 if re.search(r"\bWBS\b", t, re.I) else None
+    return 1 if wbs_text.needs_wbs(t) else None
 
 
 def parse(page_html: str) -> tuple[list[dict], int | None]:

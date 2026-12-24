@@ -11,6 +11,7 @@ from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
 
 from ..flats import geo
+from .. import health
 from . import ai, cv
 from . import db as jdb
 from .poller import load_sources, needs_poll, rematch
@@ -98,8 +99,11 @@ def build(guard) -> APIRouter:
                              WHERE m.passed IS NULL AND s.enabled=1) AS pending""",
                 (time.time() - 86400,)).fetchone()
         last = [s["last_polled_at"] for s in rows if s["last_polled_at"]]
+        used = {k for s in jdb.searches(enabled_only=True) for k in (s["spec"].get("sources") or labels)}
         return {"searches": len(rows), "enabled": sum(1 for s in rows if s["enabled"]),
                 "last_poll": max(last) if last else None,
+                "health": health.summary("jobs", list(labels), used, labels),
+                "pause_after_days": health.PAUSE_AFTER // 86400,
                 "errors": [{"name": s["name"], "error": s["last_error"]} for s in rows if s["last_error"]],
                 "per_source": per, "seen_24h": c["day"], "pending": c["pending"],
                 "sources": [{"id": k, "label": v} for k, v in labels.items()],
@@ -136,17 +140,17 @@ def build(guard) -> APIRouter:
         try:
             data = base64.b64decode(b.data, validate=True)
         except (binascii.Error, ValueError) as exc:
-            raise HTTPException(400, "kein gültiges base64") from exc
+            raise HTTPException(400, "not valid base64") from exc
         if len(data) > cv.MAX_PDF:
-            raise HTTPException(413, "PDF größer als 8 MB")
+            raise HTTPException(413, "PDF is larger than 8 MB")
         if not data.startswith(b"%PDF"):
-            raise HTTPException(400, "keine PDF-Datei")
+            raise HTTPException(400, "not a PDF file")
         try:
             text = cv.pdf_text(data)
         except Exception as exc:
-            raise HTTPException(400, f"PDF nicht lesbar: {exc}") from exc
+            raise HTTPException(400, f"PDF unreadable: {exc}") from exc
         if len(text) < 200:
-            raise HTTPException(400, "Im PDF steht kaum Text – ist es ein Scan? Bitte ein PDF mit Text hochladen.")
+            raise HTTPException(400, "The PDF holds almost no text. Is it a scan? Upload a PDF with text.")
         async with httpx.AsyncClient() as c:
             try:
                 prof = await cv.profile(c, text)
@@ -166,7 +170,7 @@ def build(guard) -> APIRouter:
         """Hand edits to the extracted profile (the model missed a skill, wrong level ...)."""
         sid = jdb.cv_owner(b.search_id)          # edits whichever CV that search reads against
         if not jdb.setting(jdb.cv_key("cv_text", sid)):
-            raise HTTPException(400, "Erst einen Lebenslauf hochladen")
+            raise HTTPException(400, "Upload a CV first")
         p = b.profile
         clean = {k: str(p.get(k) or "")[:300] for k in ("name", "headline", "location", "education", "summary")}
         clean["summary"] = str(p.get("summary") or "")[:1200]
@@ -194,7 +198,7 @@ def build(guard) -> APIRouter:
     async def suggest(b: Wish) -> dict:
         profile = _profile(b.search_id)
         if not b.wish.strip() and not profile:
-            raise HTTPException(400, "Erst einen Wunsch eingeben oder einen Lebenslauf hochladen")
+            raise HTTPException(400, "Enter what you are looking for or upload a CV first")
         async with httpx.AsyncClient() as c:
             try:
                 return await ai.suggest(c, b.wish.strip(), profile)
@@ -213,14 +217,14 @@ def build(guard) -> APIRouter:
         if not keywords:
             profile = _profile(sid)
             if not b.wish.strip() and not profile:
-                raise HTTPException(400, "Suchbegriffe, Wunsch oder Lebenslauf fehlt")
+                raise HTTPException(400, "Keywords, a wish or a CV is needed")
             async with httpx.AsyncClient() as c:
                 try:
                     keywords = (await ai.suggest(c, b.wish.strip(), profile))["keywords"]
                 except (httpx.HTTPError, ValueError, KeyError) as exc:
                     raise HTTPException(502, f"KI nicht erreichbar: {exc}") from exc
             if not keywords:
-                raise HTTPException(400, "Konnte keine Suchbegriffe ableiten – bitte selbst eintragen")
+                raise HTTPException(400, "Could not derive keywords. Enter them yourself.")
         spec = {"wish": b.wish.strip(), "keywords": keywords, "modes": modes,
                 "place": "", "lat": None, "lon": None,
                 "radius_km": max(0.0, min(float(b.radius_km or 0), 200.0))}
@@ -231,7 +235,7 @@ def build(guard) -> APIRouter:
                 except httpx.HTTPError as exc:
                     raise HTTPException(502, f"geocoder: {exc}") from exc
             if not hit:
-                raise HTTPException(400, f"„{b.place}“ nicht gefunden")
+                raise HTTPException(400, f"\"{b.place}\" not found")
             spec.update(place=hit["label"], lat=hit["lat"], lon=hit["lon"], country=hit.get("country") or "de")
         spec.update(
             employment=_list(b.employment, EMPLOYMENT), permanent_only=bool(b.permanent_only),
@@ -354,6 +358,18 @@ def build(guard) -> APIRouter:
                     (g.get("apply") or {}).get("channel", "portal") == "portal":
                 g["apply"] = d["apply"]
         return list(groups.values())
+
+    @r.get("/new-count")
+    def new_count(since: float) -> dict:
+        """Passed jobs (the same posting on several portals once) matched at or after `since`;
+        a search's first hour is backfill."""
+        where, params = _where(None, "passed")
+        with jdb.connect() as con:
+            rows = con.execute(f"""
+                SELECT m.search_id, j.source, j.source_id, j.dedupe
+                {_JOIN} WHERE {' AND '.join(where)} AND m.matched_at >= ? AND m.matched_at - s.created_at > 3600""",
+                [*params, since]).fetchall()
+        return {"new": len({f"{x['search_id']}|{x['dedupe'] or x['source'] + ':' + x['source_id']}" for x in rows})}
 
     @r.get("/counts")
     def counts(show: str = "passed") -> dict:

@@ -5,18 +5,21 @@ rent, first seen after the channel was linked, and not part of a new search's fi
 two portals or matched by two searches goes out once (title + rooms + m², as on the dashboard)."""
 from __future__ import annotations
 
+import asyncio
 import logging
 
 import httpx
 
 from .. import discord
 from . import db as fdb
+from . import message
 from .dedupe import AREA_SLACK, group, pick, title_key
 
 log = logging.getLogger("flats.discord")
 
 CHANNEL = "wohnungen"
 MAX_PER_FLUSH = 8
+MESSAGE_TIMEOUT = 150       # seconds the model gets for one landlord message
 SEED_GRACE = 3600           # a new search's first hour is its backfill, not news
 SOURCES = {"inberlinwohnen": "inberlinwohnen", "immoscout24": "ImmoScout24", "kleinanzeigen": "Kleinanzeigen"}
 HOW = {"stated": "warm", "sum": "warm", "estimated": "warm (geschätzt)"}
@@ -34,6 +37,37 @@ def _eur(v: float) -> str:
     return f"{v:,.0f} €".replace(",", ".")
 
 
+FIELD_MAX = 1024            # Discord's limit for one embed field value
+MORE = "\n(full text on the dashboard)"
+
+
+def _spoiler(text: str) -> str:
+    """The landlord message hidden behind Discord spoiler bars, cut to fit one field."""
+    text = text.strip().replace("||", "| |")          # a literal || would end the spoiler early
+    if len(text) + 4 <= FIELD_MAX:
+        return f"||{text}||"
+    keep = FIELD_MAX - 4 - 3 - len(MORE)
+    return f"||{text[:keep].rstrip()}...||{MORE}"
+
+
+async def ensure_message(client: httpx.AsyncClient, f: dict, search_id: int | None) -> None:
+    """Write the landlord message now, into the cache the dashboard's /message reads, so both the
+    embed and the dashboard button have it the moment the flat is announced. Never raises: a flat
+    without a message is still announced."""
+    profile = (search_id and fdb.setting(f"profile@{search_id}").strip()) or fdb.setting("profile")
+    if not profile.strip():
+        return
+    ph = message.profile_hash(profile)
+    old = fdb.message(f["source"], f["source_id"])
+    if old and old["profile_hash"] == ph:
+        return
+    try:
+        out = await asyncio.wait_for(message.write(client, f, profile), MESSAGE_TIMEOUT)
+        fdb.save_message(f["source"], f["source_id"], ph, out["text"], out["missing"])
+    except Exception as exc:                            # Ollama down, bad JSON, timeout ...
+        log.warning("no message for %s:%s: %r", f["source"], f["source_id"], exc)
+
+
 def embed(f: dict, search: str) -> dict:
     facts = [f"**{_eur(f['warm'])} {HOW.get(f.get('warm_kind'), 'warm')}**",
              f"{f['rooms']:g} Zi." if f.get("rooms") else "", f"{f['area']:g} m²" if f.get("area") else "",
@@ -44,12 +78,12 @@ def embed(f: dict, search: str) -> dict:
         lines.append(" · ".join(x for x in extra if x))
     if f.get("ai_note"):
         lines.append(f"*{discord.clip(f['ai_note'], 200)}*")
-    msg = fdb.message(f["source"], f["source_id"])
-    if msg and msg.get("text"):
-        lines.append("💬 Nachricht:\n```\n" + discord.clip(msg["text"].replace("```", "'''"), 1800) + "\n```")
     e = {"title": discord.clip(f["title"], 250), "url": f["url"], "color": 0x3498DB,
          "description": "\n".join(lines),
          "footer": {"text": f"{SOURCES.get(f['source'], f['source'])} · {search}"}}
+    msg = fdb.message(f["source"], f["source_id"])
+    if msg and msg.get("text"):
+        e["fields"] = [{"name": "Nachricht", "value": _spoiler(msg["text"]), "inline": False}]
     if f.get("image_url"):
         e["image"] = {"url": f["image_url"]}
     return e
@@ -82,6 +116,7 @@ async def flush(client: httpx.AsyncClient) -> int:
             continue
         if n >= MAX_PER_FLUSH:
             break
+        await ensure_message(client, best, best.get("search_id"))
         if not await discord.post(client, CHANNEL, {"embeds": [embed(best, best["search_name"])]}):
             break
         discord.mark_sent(CHANNEL, *ids, *_fold_keys(best, near=False))

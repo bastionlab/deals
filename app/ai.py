@@ -46,7 +46,7 @@ SCHEMA = {
     "required": ["verdicts"],
 }
 
-SYSTEM = """Du pruefst Kleinanzeigen-Inserate gegen einen Suchwunsch.
+SYSTEM = """Du pruefst Marktplatz-Inserate (Kleinanzeigen, Vinted, ...) gegen einen Suchwunsch.
 
 Antworte mit genau einem Verdict pro Inserat, in derselben Reihenfolge wie die Inserate,
 als Liste "verdicts". Ueberspringe kein Inserat und fuege keines hinzu.
@@ -59,20 +59,30 @@ Fuer JEDES Inserat:
 Ort, Entfernung, Versand/Abholung und Preis sind schon geprueft und spielen hier
 KEINE Rolle. Bewerte nur, ob das Produkt selbst dem Suchwunsch entspricht.
 
-Sei streng. Typische Gruende fuer ok=false:
+Sei streng bei falschem Produkt, Zubehoer/Teilen und Defekten, grosszuegig nur wenn Details
+unklar sind. Typische Gruende fuer ok=false:
 - Zahlenangaben verfehlt (zu wenig TB/GB, falsche Groesse, falsches Modell)
 - es ist nur Zubehoer, ein Gehaeuse, eine Halterung oder ein Leergeraet
 - es ist ein anderes Produkt aus derselben Kategorie
 - Zustand passt nicht zum Wunsch
+- defekt, kaputt, "Bastler" oder "nur Ersatzteile" laut Beschreibung (Verneinungen wie
+  "keine bekannten Defekte" oder "nicht defekt" sind dagegen in Ordnung)
+Titel wie "<Produkt> Armband", "Bracelet", "Strap", "Cinturino", "Chargeur", "Adapter", "Case", "Huelle"
+oder "bicep band" sind Zubehoer FUER das Produkt, nicht das Produkt selbst. Das gilt besonders bei
+fremdsprachigen Inseraten (Vinted) mit kurzem Text: ok=false, ausser der Text nennt ausdruecklich das Geraet
+(Tracker, Geraet, Akku, Kaufdatum) als Verkaufsgegenstand.
 Wenn eine geforderte Zahl im Inserat nicht auftaucht, nimm NICHT an, dass sie erfuellt ist.
 Ein genanntes Modell schliesst seine Varianten mit ein: "RTX 3090" passt auch auf "RTX 3090 Ti",
 "OC", "Super" usw. Falsches Modell heisst eine andere Nummer, nicht ein Zusatz zur selben Nummer.
 Varianten nur ablehnen, wenn der Suchwunsch sie ausdruecklich ausschliesst.
+Steht der gesuchte Modellname im Titel (z.B. "Bambu lab p1s Combo"), gilt das Modell als genannt.
 "OVP" heisst Originalverpackung: die Ware ist MIT Karton dabei, nicht nur der Karton.
 Fehlt eine Zustandsangabe, ist das kein Grund fuer ok=false. Defekt ist nur, was das Inserat
 ausdruecklich als defekt oder nicht funktionierend beschreibt.
-Mehrere Stueck, Bundles oder Sets sind in Ordnung, solange das Gesuchte dabei ist.
-Im Zweifel ok=true: ein verpasstes Schnaeppchen ist schlimmer als ein Treffer zu viel.
+Mehrere Stueck, Bundles oder Sets sind in Ordnung, solange das Gesuchte dabei ist; auch mit
+Zubehoer-Paketen (z.B. Drucker + AMS), ausser der Suchwunsch schliesst das ausdruecklich aus.
+Nur wenn Details unklar sind (nicht bei falschem Produkt, Zubehoer oder Defekt), im Zweifel ok=true:
+ein verpasstes Schnaeppchen ist schlimmer als ein Treffer zu viel.
 Antworte nur mit JSON."""
 
 
@@ -131,7 +141,7 @@ def _prompt(intent: str, batch: list[dict]) -> str:
     lines = []
     for n, li in enumerate(batch, 1):
         desc = (li.get("description") or "")[:200]
-        lines.append(f"[{n}] {li['title']} | {desc}")
+        lines.append(f"[{n}] ({li.get('source') or '?'}) {li['title']} | {desc}")
     return f"SUCHWUNSCH: {intent}\n\nINSERATE:\n" + "\n".join(lines)
 
 

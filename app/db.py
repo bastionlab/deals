@@ -58,6 +58,13 @@ CREATE TABLE IF NOT EXISTS matches (
     PRIMARY KEY (search_id, source, source_id)
 );
 
+-- which (search, source) pairs have had their first poll: that one is silent (everything on the page is old)
+CREATE TABLE IF NOT EXISTS search_seeded (
+    search_id INTEGER NOT NULL,
+    source    TEXT NOT NULL,
+    PRIMARY KEY (search_id, source)
+);
+
 CREATE INDEX IF NOT EXISTS idx_matches_new ON matches(notified_at) WHERE notified_at IS NULL;
 CREATE INDEX IF NOT EXISTS idx_listings_seen ON listings(first_seen_at DESC);
 """
@@ -112,6 +119,7 @@ def prune_orphans(con: sqlite3.Connection | None = None) -> int:
     try:
         n = con.execute(
             "DELETE FROM matches WHERE search_id NOT IN (SELECT id FROM searches)").rowcount
+        con.execute("DELETE FROM search_seeded WHERE search_id NOT IN (SELECT id FROM searches)")
         if owned:
             con.commit()
         return n
@@ -145,8 +153,10 @@ def rematch(search_id: int, spec: dict) -> dict:
     each listing to be re-posted. Newly matching listings are inserted already
     marked as notified: an edit must never fire a burst of Discord pushes.
     """
+    from . import sources
     from .filters import check
 
+    allowed = set(sources.of(spec))
     added = removed = 0
     with connect() as con:
         listings = con.execute("SELECT * FROM listings").fetchall()
@@ -156,6 +166,7 @@ def rematch(search_id: int, spec: dict) -> dict:
         for li in listings:
             key = (li["source"], li["source_id"])
             keep, _ = check(dict(li), spec)
+            keep = keep and li["source"] in allowed      # a search only shows the sites it polls
             if keep and key not in current:
                 con.execute(
                     """INSERT INTO matches (search_id, source, source_id, matched_at, notified_at)
@@ -196,6 +207,18 @@ def upsert_listing(li: dict) -> None:
                    district=COALESCE(excluded.district, district)""",
             {**li, "first_seen_at": time.time()},
         )
+
+
+def is_seeded(search_id: int, source: str) -> bool:
+    with connect() as con:
+        return con.execute("SELECT 1 FROM search_seeded WHERE search_id=? AND source=?",
+                           (search_id, source)).fetchone() is not None
+
+
+def mark_seeded(search_id: int, source: str) -> None:
+    with connect() as con:
+        con.execute("INSERT OR IGNORE INTO search_seeded (search_id, source) VALUES (?,?)",
+                    (search_id, source))
 
 
 def record_match(search_id: int, source: str, source_id: str) -> bool:
@@ -271,11 +294,13 @@ def mark_notified(search_id: int, source: str, source_id: str) -> None:
 
 
 def update_search_state(search_id: int, *, max_seen_id: int | None = None,
-                        error: str | None = None, empty: bool = False) -> int:
-    """Returns the current empty-parse streak."""
+                        error: str | None = None, empty: bool | None = False) -> int:
+    """Returns the current empty-parse streak. empty=None leaves the stored streak alone
+    (the other sources keep theirs in memory, see poller._empty_streaks)."""
     with connect() as con:
         row = con.execute("SELECT empty_streak FROM searches WHERE id=?", (search_id,)).fetchone()
-        streak = (row["empty_streak"] if row else 0) + 1 if empty else 0
+        have = row["empty_streak"] if row else 0
+        streak = have + 1 if empty else have if empty is None else 0
         if max_seen_id is not None:
             con.execute(
                 "UPDATE searches SET max_seen_id=MAX(max_seen_id,?) WHERE id=?",
@@ -308,7 +333,8 @@ def due_rechecks(limit: int, now: float | None = None) -> list[sqlite3.Row]:
                JOIN listings l ON l.source=m.source AND l.source_id=m.source_id
                JOIN searches s ON s.id=m.search_id AND s.enabled=1
                WHERE COALESCE(m.passed, 1) = 1 AND COALESCE(m.verdict, '') != 'down'
-                 AND COALESCE(l.status, '') != 'gone'""").fetchall()
+                 AND COALESCE(l.status, '') != 'gone'
+                 AND l.source = 'kleinanzeigen'   -- only its detail pages are read for sold/reserved""").fetchall()
     due = []
     for r in rows:
         age = now - (r["born"] or now)

@@ -7,6 +7,7 @@ actually ruins a feed is accessories and wanted-ads, not distant sellers.
 from __future__ import annotations
 
 import re
+import unicodedata
 
 from .config import NEARBY_KM
 
@@ -36,27 +37,36 @@ def is_berlin_plz(plz: str | None) -> bool:
     return bool(plz) and "10115" <= plz <= "14199"
 
 
+def fold(text: str | None) -> str:
+    """Lower-case, umlauts and accents flattened: Gehäuse / Gehaeuse / gehause all read 'gehause'.
+    Applied to the listing AND to the search's words, so both sides fold the same way."""
+    t = (text or "").lower().replace("ß", "ss")
+    t = "".join(c for c in unicodedata.normalize("NFKD", t) if not unicodedata.combining(c))
+    return t.replace("ae", "a").replace("oe", "o").replace("ue", "u")
+
+
 def _haystack(listing: dict) -> str:
-    return f"{listing.get('title') or ''} {listing.get('description') or ''}".lower()
+    return fold(f"{listing.get('title') or ''} {listing.get('description') or ''}")
 
 
 def check(listing: dict, spec: dict) -> tuple[bool, str | None]:
     """Return (keep, reason_if_dropped)."""
     hay = _haystack(listing)
 
-    if _WANTED.match(listing.get("title") or ""):
+    if _WANTED.match(fold(listing.get("title"))):
         return False, "wanted-ad"
 
-    for bad in (spec.get("exclude") or []):
-        if bad.lower() in hay:
+    title = fold(listing.get("title"))
+    for bad in (spec.get("exclude") or []):      # title only: the description is left to the AI
+        if fold(bad) in title:
             return False, f"excluded:{bad}"
 
-    terms = [t.lower() for t in (spec.get("terms") or []) if t.strip()]
+    terms = [fold(t) for t in (spec.get("terms") or []) if t.strip()]
     if terms and not any(t in hay for t in terms):
         return False, "no-term-match"
 
     for need in (spec.get("require") or []):
-        if need.lower() not in hay:
+        if fold(need) not in hay:
             return False, f"missing:{need}"
 
     radius = spec.get("radius_km")

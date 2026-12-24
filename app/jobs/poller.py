@@ -22,7 +22,7 @@ import time
 
 import httpx
 
-from .. import discord
+from .. import discord, health
 from . import ai, cv, match
 from . import db as jdb
 from . import notify as jnotify
@@ -194,7 +194,7 @@ async def poll_search(client: httpx.AsyncClient, search: dict, searches: list[di
     errors, seen, new = [], 0, 0
     for q in legs(spec):
         for name, mod in SOURCES.items():
-            if name not in allowed or resting(name) or not serves(mod, q["country"]):
+            if name not in allowed or resting(name) or not serves(mod, q["country"]) or health.skip("jobs", name):
                 continue
             try:
                 found = await mod.search(client, q, _limiter(mod))
@@ -202,7 +202,9 @@ async def poll_search(client: httpx.AsyncClient, search: dict, searches: list[di
                 _blocked(name, exc)
                 log.warning("[%s] %s %s: %s", search["name"], name, "remote" if q["remote"] else "local", exc)
                 errors.append(f"{getattr(mod, 'LABEL', name)}: {str(exc)[:80]}")
+                health.fail("jobs", name, str(exc)[:200] or type(exc).__name__)
                 continue
+            health.ok("jobs", name, found=bool(found))
             known = jdb.known_ids(name)
             for j in found:
                 seen += 1

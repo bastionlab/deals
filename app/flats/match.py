@@ -17,7 +17,7 @@ import time
 
 from ..config import FLAT_NEW_SELLER_DAYS
 from ..sources import kleinanzeigen as ka
-from . import geo
+from . import geo, wbs as wbs_text
 
 # Warm rent per m² below which a market flat is bait. Berlin 2026: inberlinwohnen's
 # p1 is 11 €/m², ImmoScout's 10.7; below 9.5 only Tausch ads (old contracts) are real.
@@ -72,6 +72,11 @@ def check(flat: dict, spec: dict) -> tuple[str, str | None, float | None]:
         return "hard", "WBS erforderlich", km
     if wbs == "only" and flat.get("wbs") != 1:
         return "hard", "kein WBS-Angebot", km
+
+    # The model/portal field misses "nur mit WBS 140" in a title; the text itself is checked too.
+    # soft, so it shows in Aussortiert with its reason instead of silently vanishing.
+    if wbs != "only" and flat.get("wbs") != 0 and wbs_text.needs_wbs(wbs_text.text_of(flat)):
+        return "soft", "WBS", km
 
     if not any(flat.get(k) for k in ("warm", "cold", "list_price")):
         return "hard", "kein Preis angegeben", km

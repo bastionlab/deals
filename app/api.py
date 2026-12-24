@@ -18,12 +18,13 @@ from fastapi import BackgroundTasks, Depends, FastAPI, Header, HTTPException, Re
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
-from . import ai, compose, db, filters
+from . import ai, compose, db, filters, health
 from .config import NEARBY_KM, NEW_SELLER_DAYS
 from .flats import api as flats_api
 from .flats import db as flats_db
 from .jobs import api as jobs_api
 from .jobs import db as jobs_db
+from . import sources as site_sources
 from .sources import kleinanzeigen as ka
 
 TOKEN = os.environ.get("DEALS_API_TOKEN", "")
@@ -73,7 +74,17 @@ def status() -> dict:
             (time.time() - 86400,)).fetchone()
     rows = [dict(s) for s in searches]
     last = [s["last_polled_at"] for s in rows if s["last_polled_at"]]
+    used = {k for s in rows if s["enabled"] for k in site_sources.of(json.loads(s["spec"] or "{}"))}
+    labels = {}
+    for k in site_sources.KEYS:
+        try:
+            labels[k] = site_sources.get(k).LABEL
+        except Exception:                           # a broken module still gets a row
+            labels[k] = k
     return {
+        "health": health.summary("deals", site_sources.KEYS, used, labels,
+                                 pausable=set(site_sources.KEYS) - {ka.SOURCE}),
+        "pause_after_days": health.PAUSE_AFTER // 86400,
         "searches": len(rows),
         "enabled": sum(1 for s in rows if s["enabled"]),
         "last_poll": max(last) if last else None,
@@ -99,6 +110,7 @@ def searches() -> list[dict]:
     for r in rows:
         d = dict(r)
         d["spec"] = json.loads(d.get("spec") or "{}")
+        d["spec"]["sources"] = site_sources.of(d["spec"])     # older searches read as Kleinanzeigen
         d["url"] = ka.build_url(d["spec"])
         out.append(d)
     return out
@@ -180,6 +192,23 @@ def counts(verdict: str | None = None, shipping: str | None = None,
     return {"per_search": per, "total": sum(per.values()), "sorted_out": sorted_out, **views}
 
 
+@app.get("/new-count", dependencies=[Depends(guard)])
+def new_count(since: float) -> dict:
+    """Passed matches made at or after `since` (epoch s), one per listing. A search's
+    first hour is its backfill, not news (same SEED_GRACE rule as notify.py)."""
+    where, params = _conditions(None, None, None, "passed", False)
+    with db.connect() as con:
+        n = con.execute(f"""
+            SELECT COUNT(*) AS n FROM (
+                SELECT DISTINCT m.source, m.source_id
+                FROM matches m
+                JOIN listings l ON l.source=m.source AND l.source_id=m.source_id
+                JOIN searches s ON s.id=m.search_id
+                WHERE {' AND '.join(where)} AND m.matched_at >= ? AND m.matched_at - s.created_at > 3600)""",
+            [*params, since]).fetchone()["n"]
+    return {"new": n}
+
+
 @app.get("/feed", dependencies=[Depends(guard)])
 def feed(limit: int = 60, search: int | None = None, verdict: str | None = None,
          shipping: str | None = None, show: str = "passed",
@@ -232,6 +261,7 @@ class NewSearch(BaseModel):
     shipping: str = "any"          # any | ship | pickup ("only" = legacy ship)
     intent: str = ""               # plain language; empty disables AI judging
     min_score: int = ai.DEFAULT_MIN_SCORE
+    sources: list[str] = []        # registry keys (sources.KEYS); empty = Kleinanzeigen only
 
 
 SHIPPING = {"any", "ship", "pickup"}
@@ -251,6 +281,7 @@ def _spec(body: NewSearch) -> dict:
         "intent": body.intent.strip()[:600],
         "min_score": max(0, min(int(body.min_score), 100)),
         "offers_only": True,
+        "sources": site_sources.normalize(body.sources),
     }
 
 

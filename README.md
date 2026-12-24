@@ -16,7 +16,7 @@ unknown passes, because a missed find costs more than one extra card.
 ## Deals
 
 Finds underpriced Kleinanzeigen listings near you (or shippable) and pushes them to Discord before anyone else
-notices. eBay is not implemented yet.
+notices.
 
 - **Polite polling.** One global rate limiter (`DEALS_FETCH_INTERVAL`, default 8 s, ±40 % jitter) is shared by
   every search, so request volume does not grow with the number of searches. Searches go round-robin,

@@ -7,10 +7,11 @@ import httpx
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
 
+from .. import health
 from . import db as fdb
 from ..sources.kleinanzeigen import slug
 from . import bienici, dedupe, geo, ka, message
-from .poller import CYCLE, rematch
+from .poller import CYCLE, rematch, touches_berlin
 
 
 # module level: with postponed annotations FastAPI cannot see classes local to build()
@@ -67,8 +68,23 @@ def build(guard) -> APIRouter:
                           (SELECT COUNT(*) FROM flats WHERE status = 'gone') AS gone""",
                 (time.time() - 86400,)).fetchone()
         last = [s["last_polled_at"] for s in rows if s["last_polled_at"]]
+        used: set[str] = set()
+        for s in fdb.searches(enabled_only=True):
+            cc = geo.country(s["spec"])
+            if s["spec"].get("ka_location"):
+                used.add("kleinanzeigen")
+            if cc == "de":
+                used.add("immoscout24")
+            if touches_berlin(s["spec"]):
+                used.add("inberlinwohnen")
+            if cc == "fr":
+                used.add("bienici")
         return {"searches": len(rows), "enabled": sum(1 for s in rows if s["enabled"]),
                 "last_poll": max(last) if last else None, "cycle": CYCLE,
+                "health": health.summary("flats", ["kleinanzeigen", "immoscout24", "inberlinwohnen", "bienici"], used,
+                                         {"kleinanzeigen": "Kleinanzeigen", "immoscout24": "ImmoScout24",
+                                          "inberlinwohnen": "inberlinwohnen", "bienici": "Bien'ici"},
+                                         pausable=set()),
                 "errors": [{"name": s["name"], "error": s["last_error"]} for s in rows if s["last_error"]],
                 "per_source": per, "seen_24h": c["day"], "read_by_ai": c["read"], "gone": c["gone"]}
 
@@ -125,6 +141,13 @@ def build(guard) -> APIRouter:
     def feed(search: int | None = None, show: str = "passed", limit: int = 100) -> list[dict]:
         return [fdb.decode(c) for c in _cards(search, show)[:min(limit, 300)]]
 
+    @r.get("/new-count")
+    def new_count(since: float) -> dict:
+        """Passed flats (copies folded) matched at or after `since`; a search's first hour is backfill."""
+        created = {x["id"]: x["created_at"] for x in fdb.searches()}
+        return {"new": sum(1 for c in _cards(None, "passed")
+                           if c["matched_at"] >= since and c["matched_at"] - created.get(c["search_id"], 0) > 3600)}
+
     @r.get("/liked")
     def liked() -> list[dict]:
         """Every 👍 flat once, gone ones included: the user wants to see THAT it went."""
@@ -176,7 +199,7 @@ def build(guard) -> APIRouter:
             except httpx.HTTPError as exc:
                 raise HTTPException(502, f"geocoder: {exc}") from exc
         if not hit:
-            raise HTTPException(404, "Ort nicht gefunden")
+            raise HTTPException(404, "place not found")
         return hit
 
     async def _spec(b: FlatSearch) -> dict:
@@ -186,7 +209,7 @@ def build(guard) -> APIRouter:
             try:
                 if mode == "pin":
                     if b.lat is None or b.lon is None:
-                        raise HTTPException(400, "Pin fehlt")
+                        raise HTTPException(400, "no pin set")
                     rev = await geo.reverse(c, b.lat, b.lon) or {}
                     area = {"lat": b.lat, "lon": b.lon, "bbox": None,
                             "place": b.place.strip() or rev.get("label") or f"{b.lat:.4f}, {b.lon:.4f}"}
@@ -194,10 +217,10 @@ def build(guard) -> APIRouter:
                     cc = rev.get("country") or "de"
                 else:
                     if not b.place.strip():
-                        raise HTTPException(400, "Ort fehlt")
+                        raise HTTPException(400, "no place given")
                     hit = (await geo.lookup(c, b.ref) if b.ref else None) or await geo.geocode(c, b.place.strip())
                     if not hit:
-                        raise HTTPException(400, f"„{b.place}“ nicht gefunden")
+                        raise HTTPException(400, f"\"{b.place}\" not found")
                     area = {"lat": hit["lat"], "lon": hit["lon"], "bbox": hit["bbox"], "place": hit["label"],
                             "shape": hit["shape"], "ref": hit["ref"], "full": hit["full"]}
                     if not hit["shape"]:
@@ -308,7 +331,7 @@ def build(guard) -> APIRouter:
         """The cached draft if it was written from the current profile, else a new one."""
         profile = profile_for(b.search_id)
         if not profile.strip():
-            raise HTTPException(400, "Erst ein Profil anlegen: wer ihr seid, Name, Telefon …")
+            raise HTTPException(400, "Set up a profile first: who you are, name, phone.")
         f = fdb.get(b.source, b.source_id)
         if not f:
             raise HTTPException(404, "no such flat")
